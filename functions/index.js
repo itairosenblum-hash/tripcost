@@ -592,7 +592,7 @@ Rules:
 - flightNumber: airline code + number with no space, like LY321, W62327, 6H895. For a connection list every leg in order joined with " + " (LY5 + A3 900).
 - departDate / departTime: the takeoff of the FIRST leg of that direction. arriveDate / arriveTime: the landing of the LAST leg of that direction.
 - Times are the LOCAL times printed on the document at that airport, 24-hour HH:MM. Convert 2:30 PM to 14:30. Never convert between time zones.
-- Dates YYYY-MM-DD. Many documents print day first (05/11/26, 05NOV); US documents print month first. If the landing is marked +1 or is past midnight, the arrival date is the next day.
+- Dates YYYY-MM-DD, always with a 4-digit year and nothing else (no time, no weekday). If the document prints a date without a year (05NOV, 5 Nov), still return the date: take the year from elsewhere on the document, or the nearest future year. Read the date from the flight line itself, not the booking/issue date. Many documents print day first (05/11/26, 05NOV); US documents print month first. If the landing is marked +1 or is past midnight, the arrival date is the next day.
 - from / to: IATA airport codes of the first departure and the final arrival of that direction (TLV, LCA, TBS...).
 - bookingRef: the reservation / booking / PNR / confirmation code (usually 5-7 letters and digits, called מספר הזמנה, Booking reference, PNR, Record locator, Confirmation number). NOT the 13-digit e-ticket number. If the two directions have different codes, join them with " / " in outbound-then-return order.
 - destination: the main destination city or country in Hebrew (לרנקה, טביליסי, יוון), from where the outbound flight lands.
@@ -643,14 +643,40 @@ const cleanFlight = (v) => {
   const s = cleanStr(v, 60);
   return s ? s.toUpperCase().replace(/\s*\+\s*/g, " + ").replace(/\s*\/\s*/g, " / ") : null;
 };
+// תאריך מכרטיס: מקבלים גם פורמטים שהמודל מחזיר לפעמים במקום YYYY-MM-DD
+// (2027-3-5, 2027-03-05T10:00, 05/03/2027, 05.03.27, 05MAR27, 5 Mar 2027, 05MAR בלי שנה).
+const MONTHS = { JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6, JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12 };
+const ticketDate = (v) => {
+  const s = typeof v === "string" ? v.trim().toUpperCase() : "";
+  if (!s) return null;
+  const today = new Date(new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jerusalem" }) + "T00:00:00Z");
+  const fullYear = (y) => (y == null ? null : y < 100 ? 2000 + y : y);
+  const build = (y, mo, d) => {
+    if (!(mo >= 1 && mo <= 12 && d >= 1 && d <= 31)) return null;
+    if (y == null){
+      // בלי שנה: המועד הקרוב הבא (טיסות בדרך כלל בעתיד), עם חודשיים אחורה לטיול שכבר התחיל
+      y = today.getUTCFullYear();
+      if (Date.UTC(y, mo - 1, d) < today.getTime() - 60 * 864e5) y++;
+    }
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCMonth() !== mo - 1) return null;
+    return dt.toISOString().slice(0, 10);
+  };
+  let m;
+  if ((m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/))) return build(+m[1], +m[2], +m[3]);
+  if ((m = s.match(/^(\d{1,2})[-/.](\d{1,2})(?:[-/.](\d{2,4}))?$/))) return build(fullYear(m[3] ? +m[3] : null), +m[2], +m[1]);
+  if ((m = s.match(/^(\d{1,2})\s*([A-Z]{3})[A-Z]*\.?\s*,?\s*(\d{2,4})?$/)) && MONTHS[m[2]]) return build(fullYear(m[3] ? +m[3] : null), MONTHS[m[2]], +m[1]);
+  if ((m = s.match(/^([A-Z]{3})[A-Z]*\.?\s*(\d{1,2}),?\s*(\d{2,4})?$/)) && MONTHS[m[1]]) return build(fullYear(m[3] ? +m[3] : null), MONTHS[m[1]], +m[2]);
+  return null;
+};
 const cleanIata = (v) => (typeof v === "string" && /^[A-Za-z]{3}$/.test(v.trim()) ? v.trim().toUpperCase() : null);
 const cleanLeg = (l) => {
   if (!l || typeof l !== "object") return null;
   const leg = {
     flightNumber: cleanFlight(l.flightNumber),
-    departDate: validDate(l.departDate),
+    departDate: ticketDate(l.departDate),
     departTime: validTime(l.departTime),
-    arriveDate: validDate(l.arriveDate),
+    arriveDate: ticketDate(l.arriveDate),
     arriveTime: validTime(l.arriveTime),
     from: cleanIata(l.from),
     to: cleanIata(l.to)
@@ -687,6 +713,7 @@ export const scanTickets = onCall({ secrets: [GEMINI_API_KEY], timeoutSeconds: 3
 
   const r = await askGemini({ parts: [...parts, { text: context }], instructions: TICKET_INSTRUCTIONS, schema: TICKET_SCHEMA, what: "ticket" });
 
+  console.log("scanTickets raw legs", JSON.stringify({ outbound: r.outbound, return: r.return }));
   const outbound = cleanLeg(r.outbound);
   const ret = cleanLeg(r.return);
   const bookingRef = cleanStr(r.bookingRef, 40);
