@@ -3215,13 +3215,19 @@ function guardLocked(){
 }
 
 /* ========================= Rendering: Trip tabs ========================= */
+// Upcoming/active trips in date order: earliest start first, undated trips last.
+function byTripDate(a, b){
+  const da = a.startDate || a.endDate || "", db = b.startDate || b.endDate || "";
+  if (!da !== !db) return da ? -1 : 1;
+  return da.localeCompare(db) || (a.endDate || "").localeCompare(b.endDate || "");
+}
 function renderTripTabs(){
   const wrap = document.getElementById('tripTabs');
   wrap.innerHTML = "";
   // Finished trips stay out of the quick tab strip (still reachable, and editable, via the
   // full "ניהול טיולים" list) — unless it's the one currently open, so switching to it and
   // marking it finished doesn't yank the view out from under you.
-  state.trips.filter(t => !t.finished || t.id === state.activeTripId).forEach(t => {
+  state.trips.filter(t => !t.finished || t.id === state.activeTripId).sort(byTripDate).forEach(t => {
     const chip = document.createElement('button');
     chip.className = 'trip-chip' + (t.id === state.activeTripId ? ' active' : '');
     chip.textContent = t.name || "טיול ללא שם";
@@ -4020,8 +4026,9 @@ function renderDeskNav(){
       <b>${escapeHtml(t.name || "טיול ללא שם")}</b>
       <span>${tripRange(t) ? `<bdi dir="ltr">${tripRange(t)}</bdi> · ` : ""}₪${fmtMoney(tripTotalILS(t))}</span>
     </button>`;
-  const open = state.trips.filter(t => !t.finished);
-  const done = state.trips.filter(t => t.finished);
+  const open = state.trips.filter(t => !t.finished).sort(byTripDate);
+  const done = state.trips.filter(t => t.finished)
+    .sort((a,b) => (b.endDate || b.finishedAt || "").localeCompare(a.endDate || a.finishedAt || ""));
   nav.innerHTML = `
     <div class="dn-brand"><span class="mark">TripCost</span><span class="sub">מעקב הוצאות</span></div>
     <button type="button" class="dn-new" id="dnNewTrip">${DESK_ICONS.plus} טיול חדש</button>
@@ -4480,7 +4487,7 @@ function openTripsList(){
         <button class="mini-btn" data-id="${t.id}">עריכה</button>
       </div>
     </div>`;
-  const active = state.trips.filter(t => !t.finished);
+  const active = state.trips.filter(t => !t.finished).sort(byTripDate);
   const done = state.trips.filter(t => t.finished)
     .sort((a,b) => (b.endDate || b.finishedAt || "").localeCompare(a.endDate || a.finishedAt || ""));
   wrap.innerHTML =
