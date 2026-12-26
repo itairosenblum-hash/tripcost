@@ -587,6 +587,20 @@
   .btn-danger-outline{color:var(--danger);border-color:var(--danger-tint);background:var(--danger-tint);}
   .hint{font-size:13.5px;color:var(--ink-soft);margin-top:-8px;margin-bottom:14px;}
 
+  /* ---- Sign-in gate: nothing of the trips is shown (or rendered) until an account is connected ---- */
+  #loginGate{display:none;}
+  body.locked #app, body.locked #bgPlane, body.locked .overlay, body.locked .undo-toast{display:none !important;}
+  body.locked #loginGate{
+    position:fixed;inset:0;z-index:55;display:flex;align-items:center;justify-content:center;
+    padding:calc(24px + var(--safe-t)) 20px calc(24px + var(--safe-b));background:var(--bg);overflow:auto;
+  }
+  .gate-card{width:100%;max-width:380px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius-card);
+    box-shadow:var(--shadow);padding:32px 24px 24px;text-align:center;}
+  .gate-card h1{margin:0;font-family:'Frank Ruhl Libre',serif;font-size:34px;color:var(--teal);line-height:1.1;}
+  .gate-card p{margin:10px 0 22px;font-size:15px;line-height:1.55;color:var(--ink-soft);}
+  .gate-card button{width:100%;margin-top:10px;min-height:46px;}
+  .gate-card [hidden]{display:none;}
+
   /* ---- Version footer (like matlam): when this page was published, plus a hint if GitHub has a newer one ---- */
   #versionFooter{text-align:center;font-size:12px;color:var(--ink-soft);padding:18px 10px 96px;}
   #versionFooter a{color:var(--teal-dark);font-weight:700;}
@@ -1186,7 +1200,7 @@
   #cropOverlay.working .crop-edit,#cropOverlay.working .crop-preview{visibility:hidden;}
 </style>
 </head>
-<body>
+<body class="locked">
 <div id="bgPlane" aria-hidden="true">
   <svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
     <g fill="currentColor">
@@ -1201,6 +1215,15 @@
   </svg>
 </div>
 <div id="ptr" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M12 4v13M6 11l6 6 6-6" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+<main id="loginGate">
+  <div class="gate-card">
+    <h1 dir="ltr">TripCost</h1>
+    <p id="gateText" role="status">בודק חיבור…</p>
+    <button type="button" class="btn-primary" id="gateSignIn" hidden>התחברות עם Google</button>
+    <button type="button" class="btn-primary" id="gateRetry" hidden>ניסיון חוזר</button>
+    <button type="button" class="btn-ghost" id="gateSwitch" hidden>התחברות עם חשבון אחר</button>
+  </div>
+</main>
 <div id="app">
 
   <nav id="deskNav" aria-label="ניווט ראשי"></nav>
@@ -1274,7 +1297,7 @@
       </section>
     </div>
 
-    <div id="versionFooter">TripCost · עודכן <span id="versionStamp" dir="ltr">18/11/2026 21:53</span><span id="versionUpdateHint"></span></div>
+    <div id="versionFooter">TripCost · עודכן <span id="versionStamp" dir="ltr">26/12/2026 16:19</span><span id="versionUpdateHint"></span></div>
   </main>
 
   <div class="fab">
@@ -2070,6 +2093,9 @@ function loadState(){
       if (parsed && Array.isArray(parsed.trips)) return parsed;
     }
   }catch(e){ console.warn("tripcost: failed to load state", e); }
+  // No usable local copy: also forget the sync baseline. Otherwise everything the baseline lists would
+  // look "deleted on this device", and those deletions would be pushed to the cloud.
+  try{ localStorage.removeItem("tripcost.syncBase"); localStorage.removeItem("tripcost.syncDocPath"); }catch(e){}
   return defaultState();
 }
 
@@ -2253,6 +2279,7 @@ function sameSyncedContent(a, b){
 }
 
 function saveState(){
+  if (leaving) return;   // signing out: the local copy is being removed
   stampLocalChanges();
   try{
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -2338,13 +2365,64 @@ function setSyncStatus(mode, text){
   lastSyncStatus = { mode, text: text || 'סנכרון בענן' };
   if (typeof renderDeskSync === 'function') renderDeskSync();
 }
+/* ---- Sign-in gate ----
+   The trips are shown only while an account is connected. SESSION_KEY remembers that this device has a
+   connected account, so the app still opens from the local copy with no network (abroad, in flight).
+   Being signed out only hides the local copy; it is deleted solely by signOutFlow(), after checking
+   against the server that everything in it is in the cloud. */
+const SESSION_KEY = "tripcost.session";       // {uid, active, shared}
+const STASH_PREFIX = "tripcost.stash.";       // + doc path: local data of another account, kept until it's back
+let appLocked = true;
+let leaving = false;                          // sign-out in progress, the page is about to reload
+let gateTimer = null;
+
+function loadSession(){
+  try{ return JSON.parse(localStorage.getItem(SESSION_KEY)) || null; }catch(e){ return null; }
+}
+function saveSession(s){ try{ localStorage.setItem(SESSION_KEY, JSON.stringify(s)); }catch(e){} }
+
+function setGate(mode, text){   // 'checking' | 'signin' | 'loading' | 'error'
+  if (!appLocked) return;
+  document.getElementById('gateText').textContent = text || {
+    checking: "בודק חיבור…",
+    signin: "התחברו עם חשבון Google כדי לראות את הטיולים וההוצאות.",
+    loading: "טוען את הנתונים שלכם…",
+    error: "אין חיבור לשרת. בדקו את האינטרנט ונסו שוב."
+  }[mode];
+  document.getElementById('gateSignIn').hidden = mode !== 'signin';
+  document.getElementById('gateRetry').hidden = mode !== 'error';
+  document.getElementById('gateSwitch').hidden = !(mode === 'error' && cloudUser);
+  clearTimeout(gateTimer);
+  if (mode === 'checking' || mode === 'loading') gateTimer = setTimeout(() => setGate('error'), 20000);
+}
+function unlockApp(){
+  if (cloudUser) saveSession({ uid: cloudUser.uid, active: true, shared: sharedFrom });
+  if (!appLocked) return;
+  clearTimeout(gateTimer);
+  appLocked = false;
+  document.body.classList.remove('locked');
+  renderAll();
+  refreshRatesFromWeb(true); // quietly refresh USD/EUR rates every time the app opens
+}
+// Hide the data. A reload is what clears whatever was already drawn; the local copy stays.
+function lockApp(){
+  const s = loadSession();
+  if (s) saveSession(Object.assign(s, { active: false }));
+  if (!appLocked){ leaving = true; location.reload(); return; }
+  setGate('signin');
+}
+document.getElementById('gateSignIn').addEventListener('click', signInWithGoogle);
+document.getElementById('gateRetry').addEventListener('click', () => location.reload());
+document.getElementById('gateSwitch').addEventListener('click', () => leaveApp(false));
+
 let lastSyncStatus = { mode: 'off', text: 'סנכרון בענן' };
 
 function initFirebaseIfConfigured(){
   const cfg = loadFirebaseConfig();
   if (!cfg) { setSyncStatus('off', ''); return; }
   if (typeof firebase === 'undefined'){
-    setSyncStatus('err', 'ספריית Firebase לא נטענה (בדוק חיבור לאינטרנט)');
+    setSyncStatus('err', 'אין חיבור · מוצגים הנתונים מהמכשיר');
+    setGate('error');
     return;
   }
   try{
@@ -2365,17 +2443,27 @@ function initFirebaseIfConfigured(){
       }
     });
     fbAuth.onAuthStateChanged(user => {
+      if (leaving) return;
       if (user){
+        const session = loadSession();
+        if (!appLocked && session && session.uid !== user.uid){ lockApp(); return; }  // switched in another tab
         cloudUser = user;
+        setGate('loading');
         setSyncStatus('syncing', 'מתחבר לנתונים...');
         resolveSyncTarget(user).then(() => {
           if (cloudUser !== user) return;   // signed out / switched meanwhile
           setSyncStatus('on', sharedFrom
             ? `מחובר לנתונים של ${sharedFrom.ownerName || sharedFrom.ownerEmail || 'חשבון משותף'}`
             : `מחובר כ-${user.displayName || user.email || ''}`);
+          // The local copy already belongs to this account: no need to wait for the server
+          if (localStorage.getItem(SYNC_DOC_KEY) === syncRef.path) unlockApp();
           startCloudListener();
           renderSyncOverlay();
           refreshDriveStatus();
+        }).catch(e => {
+          console.warn("tripcost: could not find the data to sync with", e);
+          setSyncStatus('err', 'אין חיבור · מוצגים הנתונים מהמכשיר');
+          setGate('error');
         });
       } else {
         cloudUser = null;
@@ -2383,12 +2471,14 @@ function initFirebaseIfConfigured(){
         driveStatus = null;
         if (cloudUnsub){ cloudUnsub(); cloudUnsub = null; }
         setSyncStatus('off', 'לחצו כאן להתחברות לסנכרון');
+        lockApp();
       }
       renderSyncOverlay();
     });
   }catch(e){
     console.error("tripcost: firebase init failed", e);
     setSyncStatus('err', 'החיבור ל-Firebase נכשל — בדוק את ה-config');
+    setGate('error');
   }
 }
 
@@ -2406,8 +2496,20 @@ async function resolveSyncTarget(user){
     try{
       const inv = await fbDb.collection('invites').doc(user.email.toLowerCase()).get();
       const d = inv.exists ? inv.data() : null;
-      if (d && d.ownerUid && d.ownerUid !== user.uid){ ownerUid = d.ownerUid; sharedFrom = d; }
+      if (d && d.ownerUid && d.ownerUid !== user.uid){
+        ownerUid = d.ownerUid;
+        sharedFrom = { ownerUid, ownerEmail: d.ownerEmail || "", ownerName: d.ownerName || "" };
+      }
     }catch(e){
+      // Lookup failed (usually no network): stay with the doc this account used here last time. Guessing
+      // "own data" would send someone else's shared trips into this account's own doc.
+      const session = loadSession(), known = localStorage.getItem(SYNC_DOC_KEY);
+      if (session && session.uid === user.uid && known){
+        sharedFrom = session.shared || null;
+        syncRef = fbDb.doc(known);
+        return;
+      }
+      if (e && e.code === 'unavailable') throw e;
       // e.g. security rules not updated yet — just use your own data
       console.warn("tripcost: invite lookup failed", e);
     }
@@ -2429,6 +2531,7 @@ function parseRemote(snap){
 
 // Adopt `newState` as the local state without it counting as a local edit.
 function adoptState(newState){
+  if (leaving) return;
   isApplyingRemote = true;
   try{
     state = newState;
@@ -2451,45 +2554,90 @@ function mergeRemoteIntoLocal(remote){
   return merged;
 }
 
+// The untouched "my first trip" every fresh install starts with — not real data.
+function isPlaceholderTrip(t){
+  return t.name === "הטיול הראשון שלי" && !(t.expenses || []).length && !t.startDate && !t.endDate && !t.budget;
+}
+function readStash(docPath){
+  try{ return JSON.parse(localStorage.getItem(STASH_PREFIX + docPath)) || null; }catch(e){ return null; }
+}
+/* First contact of this device's data with `docPath`, whose cloud copy is `remote` (null = no data there yet).
+   Nothing local is ever dropped:
+   - data of another account is put aside, and merged back when that account connects here again;
+   - data that never belonged to an account is merged into this one.
+   Throws if it can't be stored (full storage), leaving everything as it was. */
+function attachLocalTo(docPath, remote){
+  const prev = localStorage.getItem(SYNC_DOC_KEY);
+  let mine = null;
+  stampLocalChanges();
+  if (prev){
+    const older = readStash(prev);
+    localStorage.setItem(STASH_PREFIX + prev, JSON.stringify(older ? mergeStates(state, older) : state));
+  }else{
+    const trips = state.trips.filter(t => !isPlaceholderTrip(t));
+    if (trips.length) mine = Object.assign({}, state, { trips, _metaU: 0 });
+  }
+  let next = remote;
+  [mine, readStash(docPath)].forEach(extra => { if (extra) next = next ? mergeStates(extra, next) : extra; });
+  if (!next) next = prev ? defaultState() : state;
+  if (!next.trips.some(t => t.id === next.activeTripId)) next.activeTripId = next.trips[0] && next.trips[0].id;
+  adoptState(next);
+  if (localStorage.getItem(STORAGE_KEY) !== JSON.stringify(state)) throw new Error("local storage is full");
+  localStorage.setItem(SYNC_DOC_KEY, docPath);
+  localStorage.removeItem(STASH_PREFIX + docPath);
+}
+
 function startCloudListener(){
   if (cloudUnsub) cloudUnsub();
   if (!syncRef) return;
   const ref = syncRef;
   const docPath = ref.path;
-  cloudUnsub = ref.onSnapshot(snap => {
+  cloudUnsub = ref.onSnapshot({ includeMetadataChanges: true }, snap => {
+    if (leaving) return;
+    // Not the server's answer (offline, or the echo of our own write). In particular a missing doc here
+    // only means "not known yet", never "this account has no data".
+    if (snap.metadata.fromCache){
+      setSyncStatus('off', 'אין חיבור · מוצגים הנתונים מהמכשיר');
+      setGate('error');
+      return;
+    }
+    if (snap.metadata.hasPendingWrites) return;
     const d = snap.exists ? snap.data() : null;
     shareMembers = (d && Array.isArray(d.members)) ? d.members : [];
     renderShareSection();
-    if (!snap.exists || !(d && d.payload)){
-      if (sharedFrom){
-        setSyncStatus('err', 'הנתונים המשותפים לא נמצאו');
+    const attached = localStorage.getItem(SYNC_DOC_KEY) === docPath;
+    const hasData = !!(d && d.payload);
+    if (!hasData && sharedFrom){
+      setSyncStatus('err', 'הנתונים המשותפים לא נמצאו');
+      setGate('error', 'הנתונים המשותפים לא נמצאו.');
+      return;
+    }
+    const remote = hasData ? parseRemote(snap) : null;
+    if (hasData && !remote){
+      setSyncStatus('err', 'הנתונים בענן לא נקראו');
+      setGate('error', 'הנתונים בענן לא נקראו. נסו שוב.');
+      return;
+    }
+    if (!attached){
+      try{ attachLocalTo(docPath, remote); }
+      catch(e){
+        console.error("tripcost: could not store the cloud data", e);
+        setSyncStatus('err', 'שמירת הנתונים במכשיר נכשלה');
+        setGate('error', 'שמירת הנתונים במכשיר נכשלה. ייתכן שנגמר מקום האחסון.');
         return;
       }
-      // first time this account connects: seed the cloud with whatever is stored locally
-      localStorage.setItem(SYNC_DOC_KEY, docPath);
-      pushToCloudNow();
-      return;
     }
-    if (snap.metadata.hasPendingWrites) return; // echo of our own write — ignore
-    const remote = parseRemote(snap);
-    if (!remote) return;
-
-    if (localStorage.getItem(SYNC_DOC_KEY) !== docPath){
-      // Local data belongs to another account/doc (or predates this version): take the cloud copy
-      // as-is rather than mixing, e.g., a fresh device's placeholder trip into shared data.
-      localStorage.setItem(SYNC_DOC_KEY, docPath);
-      adoptState(Object.assign(remote, {
-        activeTripId: remote.trips.some(t => t.id === state.activeTripId) ? state.activeTripId : remote.activeTripId
-      }));
-      setSyncStatus('on', 'מעודכן מהענן ✓');
-      return;
+    if (!remote) pushToCloudNow();   // first time this account connects: seed the cloud
+    else {
+      const merged = attached ? mergeRemoteIntoLocal(remote) : state;
+      if (!sameSyncedContent(merged, remote)) schedulePushToCloud();   // we have things the cloud lacks
+      else setSyncStatus('on', 'מעודכן מהענן ✓');
     }
-    const merged = mergeRemoteIntoLocal(remote);
-    if (!sameSyncedContent(merged, remote)) schedulePushToCloud();   // we have things the cloud lacks
-    else setSyncStatus('on', 'מעודכן מהענן ✓');
+    unlockApp();
   }, err => {
     console.error("tripcost: firestore listener error", err);
     setSyncStatus('err', 'שגיאת סנכרון — ' + (err.code || ''));
+    setGate('error', err.code === 'permission-denied' ? 'לחשבון הזה אין הרשאה לנתונים.' : '');
   });
 }
 
@@ -2501,11 +2649,13 @@ function schedulePushToCloud(){
 }
 
 let pushInFlight = false, pushAgain = false;
-async function pushToCloudNow(){
-  if (!cloudUser || !fbDb || !syncRef) return;
-  if (pushInFlight){ pushAgain = true; return; }
+async function pushToCloudNow(){   // → true once the cloud has everything we have
+  if (leaving || !cloudUser || !fbDb || !syncRef) return false;
+  if (localStorage.getItem(SYNC_DOC_KEY) !== syncRef.path) return false;  // the cloud copy hasn't arrived yet
+  if (pushInFlight){ pushAgain = true; return false; }
   pushInFlight = true;
   const ref = syncRef;
+  let ok = false;
   stampLocalChanges();
   try{
     let written = null;
@@ -2522,10 +2672,10 @@ async function pushToCloudNow(){
       written = toWrite;
     });
     if (ref === syncRef && written){
-      localStorage.setItem(SYNC_DOC_KEY, ref.path);
       mergeRemoteIntoLocal(written);   // pull in anything the other side added meanwhile
     }
     setSyncStatus('on', 'מעודכן ✓');
+    ok = true;
   }catch(err){
     console.error("tripcost: push failed", err);
     setSyncStatus('err', 'שמירה בענן נכשלה' + (err && err.code === 'permission-denied' ? ' (אין הרשאה)' : ''));
@@ -2533,6 +2683,7 @@ async function pushToCloudNow(){
     pushInFlight = false;
     if (pushAgain){ pushAgain = false; schedulePushToCloud(); }
   }
+  return ok;
 }
 
 function signInWithGoogle(){
@@ -2882,8 +3033,84 @@ function removeFileFromDrive(driveId){
   callFn("removeAttachment", 30000)({ driveId }).catch(e => console.warn("tripcost: drive remove failed", e));
 }
 
-function signOutCloud(){
-  if (fbAuth) fbAuth.signOut();
+const waitMs = ms => new Promise(r => setTimeout(r, ms));
+
+// Resolves to "" when everything on this device is safely in the account, otherwise to what isn't.
+async function whatIsNotInCloud(){
+  if (!cloudUser || !syncRef || localStorage.getItem(SYNC_DOC_KEY) !== syncRef.path) return "הסנכרון עם החשבון עוד לא הושלם.";
+  // 1. attached files that exist only here
+  if (!driveStatus || !driveStatus.connected) await refreshDriveStatus();
+  while (pendingUploadRunning) await waitMs(150);
+  await uploadPendingLocalFiles();
+  let localFiles = 0;
+  for (const t of state.trips) for (const e of (t.expenses || [])) for (const a of (e.attachments || [])){
+    if (a.driveId) continue;
+    let rec = null;
+    try{ rec = await idbGet(a.id); }catch(err){}
+    if (rec) localFiles++;
+  }
+  // 2. the trips themselves: push, then read back from the server and compare
+  clearTimeout(pushTimer);
+  while (pushInFlight) await waitMs(100);
+  if (!await pushToCloudNow()) return "לא הצלחתי לשמור את השינויים האחרונים בענן.";
+  const remote = parseRemote(await syncRef.get({ source: 'server' }));
+  const content = s => {
+    const fp = fingerprint(s), sorted = o => Object.keys(o).sort().map(k => [k, o[k]]);
+    return JSON.stringify([sorted(fp.trips), sorted(fp.expenses), fp.meta]);
+  };
+  if (!remote || content(mergeStates(state, remote)) !== content(remote)) return "חלק מהנתונים עוד לא נמצאים בענן.";
+  if (localFiles) return localFiles === 1 ? "קובץ מצורף אחד שמור רק במכשיר הזה ולא הועלה לדרייב."
+                                          : `${localFiles} קבצים מצורפים שמורים רק במכשיר הזה ולא הועלו לדרייב.`;
+  return "";
+}
+
+async function clearLocalData(){
+  const ids = [];
+  state.trips.forEach(t => (t.expenses || []).forEach(e => (e.attachments || []).forEach(a => ids.push(a.id))));
+  [STORAGE_KEY, SYNC_BASE_KEY, SYNC_DOC_KEY, SESSION_KEY, STORY_PHOTO_KEY].forEach(k => { try{ localStorage.removeItem(k); }catch(e){} });
+  // Data put aside for another account may still need its files, so then only this account's are removed
+  if (Object.keys(localStorage).some(k => k.startsWith(STASH_PREFIX))){ await Promise.all(ids.map(idbDelete)); return; }
+  try{
+    const db = await openFilesDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(FILES_STORE, "readwrite");
+      tx.objectStore(FILES_STORE).clear();
+      tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+    });
+  }catch(e){ console.warn("tripcost: clearing local files failed", e); }
+}
+
+// Sign out and go back to the gate. wipe=false keeps the (hidden) local copy for the next sign-in.
+async function leaveApp(wipe){
+  leaving = true;
+  clearTimeout(pushTimer);
+  try{ await fbAuth.signOut(); }
+  catch(e){
+    console.error("tripcost: sign-out failed", e);
+    leaving = false;
+    toast("ההתנתקות נכשלה — נסו שוב");
+    return;
+  }
+  if (cloudUnsub){ cloudUnsub(); cloudUnsub = null; }
+  if (wipe) await clearLocalData();
+  else { const s = loadSession(); if (s) saveSession(Object.assign(s, { active: false })); }
+  location.reload();
+}
+
+async function signOutFlow(){
+  if (!confirm("להתנתק?\n\nהנתונים נשארים בחשבון שלכם ויימחקו רק מהמכשיר הזה. כדי לראות אותם שוב מתחברים מחדש.")) return;
+  uploadUI.show("מתנתק…", { hint: "מוודא שהכול שמור בחשבון לפני שמנקים את המכשיר." });
+  uploadUI.crawl(0, 0.95, ["מסנכרן ובודק מול השרת…"], 20);
+  let problem;
+  try{
+    problem = await Promise.race([whatIsNotInCloud(), waitMs(120000).then(() => "הבדיקה מול השרת לא הסתיימה.")]);
+  }catch(e){
+    console.warn("tripcost: sign-out check failed", e);
+    problem = "אין חיבור לשרת, ולכן אי אפשר לוודא שהכול שמור בענן.";
+  }
+  uploadUI.hide();
+  if (problem && !confirm(problem + "\n\nלהתנתק בכל זאת? שום דבר לא יימחק: הנתונים יוסתרו, יישארו במכשיר הזה ויסונכרנו כשתתחברו שוב.")) return;
+  await leaveApp(!problem);
 }
 
 function renderSyncOverlay(){
@@ -3004,8 +3231,7 @@ document.getElementById('btnSaveFirebaseConfig').addEventListener('click', () =>
 document.getElementById('btnGoogleSignIn').addEventListener('click', signInWithGoogle);
 document.getElementById('btnDriveConnect').addEventListener('click', connectDrive);
 document.getElementById('btnSignOut').addEventListener('click', () => {
-  if (!confirm("להתנתק מהסנכרון? הנתונים המקומיים במכשיר הזה יישארו.")) return;
-  signOutCloud();
+  signOutFlow();
 });
 document.getElementById('overlaySync').addEventListener('click', (e) => { if (e.target.id === 'overlaySync') closeOverlay('overlaySync'); });
 
@@ -3961,6 +4187,7 @@ function renderFinishedSummary(){
 }
 
 function renderAll(){
+  if (appLocked) return;   // signed out: nothing is drawn, not even hidden
   renderTripTabs();
   renderFinishedSummary();
   renderTripInfoStrip();
@@ -4448,7 +4675,7 @@ document.getElementById('deskScan').addEventListener('click', () => {
 });
 // Keyboard: N = new expense, Ctrl/⌘+K or / = search (desktop only, never while typing or with a window open)
 document.addEventListener('keydown', (e) => {
-  if (!DESK_MQ.matches || document.querySelector('.overlay.show, #storyView.show')) return;
+  if (appLocked || !DESK_MQ.matches || document.querySelector('.overlay.show, #storyView.show')) return;
   const typing = e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]');
   if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK'){ e.preventDefault(); document.getElementById('expenseSearchInput').focus(); return; }
   if (e.key === 'Escape' && deskChecked.size && !typing){ deskChecked.clear(); renderExpenses(); return; }
@@ -6437,10 +6664,11 @@ document.getElementById('mainCol').addEventListener('scroll', (e) => {
 }, {passive:true});
 
 /* ---- Version check (same as matlam) ----
-   BUILD_STAMP / BUILD_EPOCH are updated on every push that changes this page. If GitHub has a
-   newer commit of index.html than the one loaded, the footer offers a refresh. */
-const BUILD_STAMP = '18/11/2026 21:53';
-const BUILD_EPOCH = 1795031592748; // ms — when this exact file was pushed
+   BUILD_STAMP / BUILD_EPOCH are updated on every push that changes this page. The page
+   published on the site is compared with this one; if its BUILD_EPOCH is later, the footer offers a
+   refresh. (Comparing with commit dates showed the hint forever whenever a push forgot the stamp.) */
+const BUILD_STAMP = '26/12/2026 16:19';
+const BUILD_EPOCH = 1798294742713; // ms — when this exact file was pushed
 async function reloadFresh(){
   try{
     const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
@@ -6449,25 +6677,15 @@ async function reloadFresh(){
   }catch(e){}
   location.reload();
 }
+let lastVersionCheck = 0;
 function checkForNewVersion(){
-  fetch('https://api.github.com/repos/itairosenblum-hash/tripcost/commits?sha=main&path=index.html&per_page=1', { cache: 'no-store' })
-    .then(r => r.json())
-    .then(list => {
-      const c = Array.isArray(list) ? list[0] : null;
-      if (!c || !c.sha) return;
-      // The page doesn't know its own commit, and merge times don't match a hand-set stamp. So the
-      // latest commit seen the first time THIS page text runs (the service worker loads fresh copies
-      // while online) is taken as its own; a different latest commit later = a newer version exists.
-      const key = 'tripcost.buildSha.' + BUILD_STAMP;
-      let mine = null;
-      try { mine = localStorage.getItem(key); } catch(e){}
-      if (!mine){
-        const commitMs = c.commit && c.commit.committer ? Date.parse(c.commit.committer.date) : 0;
-        // A cached page that's clearly older than the latest commit still gets the hint.
-        if (commitMs && commitMs > BUILD_EPOCH + 2 * 24 * 3600 * 1000) mine = "";
-        else { try { localStorage.setItem(key, c.sha); } catch(e){} return; }
-      }
-      if (mine === c.sha) return;
+  if (Date.now() - lastVersionCheck < 15 * 60 * 1000) return;
+  lastVersionCheck = Date.now();
+  fetch('./index.html', { cache: 'no-store' })
+    .then(r => r.ok ? r.text() : "")
+    .then(html => {
+      const m = /const BUILD_EPOCH = (\d+)/.exec(html);
+      if (!m || Number(m[1]) <= BUILD_EPOCH) return;
       const hint = document.getElementById('versionUpdateHint');
       if (hint && !hint.firstChild){
         hint.append(" · ");
@@ -7526,9 +7744,8 @@ function storyDownload(files){
 }
 
 /* ========================= Init ========================= */
-renderAll();
+{ const s = loadSession(); if (s && s.active) unlockApp(); else setGate('checking'); }
 initFirebaseIfConfigured();
-refreshRatesFromWeb(true); // quietly refresh USD/EUR rates every time the app opens
 (function(){
   const id = new URLSearchParams(location.search).get('story');
   if (id) openSharedStory(id);
