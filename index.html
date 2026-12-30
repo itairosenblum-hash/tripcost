@@ -444,6 +444,12 @@
   .progress-pct{font-size:22px;font-weight:800;color:var(--ink);font-variant-numeric:tabular-nums;}
   .progress-card h3{text-align:center;}
   .progress-status{text-align:center;}
+  .pdfpw-overlay{z-index:95;}
+  .pdfpw-name{font-size:13px;color:var(--ink-soft);word-break:break-word;margin:4px 0 14px;}
+  .pdfpw-row{display:flex;gap:8px;}
+  .pdfpw-row input{flex:1;min-width:0;font:inherit;font-size:16px;padding:11px 12px;border:1px solid var(--border);border-radius:10px;background:var(--card);color:var(--ink);text-align:left;}
+  .pdfpw-row .btn-ghost{flex:none;padding:0 14px;}
+  .pdfpw-error{color:#c0392b;font-size:13.5px;font-weight:600;margin-top:8px;}
   .up-cancel{width:100%;margin-top:12px;}
   .up-cancel[hidden]{display:none;}
 
@@ -1297,7 +1303,7 @@
       </section>
     </div>
 
-    <div id="versionFooter">TripCost · עודכן <span id="versionStamp" dir="ltr">26/12/2026 16:19</span><span id="versionUpdateHint"></span></div>
+    <div id="versionFooter">TripCost · עודכן <span id="versionStamp" dir="ltr">30/12/2026 11:37</span><span id="versionUpdateHint"></span></div>
   </main>
 
   <div class="fab">
@@ -1749,6 +1755,23 @@
   </div>
 </div>
 
+<div class="progress-overlay pdfpw-overlay" id="pdfPassword" role="dialog" aria-modal="true" aria-labelledby="pdfPwTitle">
+  <form class="progress-card" id="pdfPwForm" autocomplete="off">
+    <h3 id="pdfPwTitle">🔒 הקובץ מוגן בסיסמה</h3>
+    <div class="pdfpw-name"><bdi id="pdfPwName"></bdi></div>
+    <div class="pdfpw-row">
+      <input type="password" id="pdfPwInput" dir="ltr" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="סיסמת הקובץ" placeholder="סיסמה">
+      <button type="button" class="btn-ghost" id="pdfPwShow" aria-pressed="false">הצגה</button>
+    </div>
+    <div class="pdfpw-error" id="pdfPwError" role="alert" hidden>הסיסמה שגויה, נסו שוב</div>
+    <div class="hint" id="pdfPwHint" style="margin:10px 0 0;"></div>
+    <div class="sheet-actions">
+      <button type="submit" class="btn-primary">פתיחה</button>
+      <button type="button" class="btn-ghost" id="pdfPwCancel">ביטול</button>
+    </div>
+  </form>
+</div>
+
 <div class="toast" id="toast"></div>
 <div class="undo-toast" id="undoToast">
   <span id="undoToastText"></span>
@@ -1925,10 +1948,103 @@ function loadPdfjs(){
   }
   return pdfjsPromise;
 }
-// Android browsers can't show a PDF inside a page, so every page is drawn onto a canvas.
-async function renderPdfInto(bytes, container){
+/* ---- Password-protected PDFs ----
+   The password is typed here and used only on this device: it is never sent or stored. It is kept in
+   memory until the page closes, so several files with the same password ask only once. */
+let pdfPassword = null;
+function askPdfPassword(name, wrong, hint){
+  return new Promise(resolve => {
+    const ov = document.getElementById('pdfPassword'), form = document.getElementById('pdfPwForm');
+    const input = document.getElementById('pdfPwInput'), show = document.getElementById('pdfPwShow');
+    const setShown = (on) => {
+      input.type = on ? "text" : "password";
+      show.textContent = on ? "הסתרה" : "הצגה";
+      show.setAttribute('aria-pressed', String(on));
+    };
+    document.getElementById('pdfPwName').textContent = name || "קובץ PDF";
+    document.getElementById('pdfPwHint').textContent = hint || "";
+    document.getElementById('pdfPwError').hidden = !wrong;
+    input.value = ""; setShown(false);
+    const finish = (value) => {
+      form.onsubmit = show.onclick = ov.onkeydown = document.getElementById('pdfPwCancel').onclick = null;
+      input.value = "";
+      ov.classList.remove('show');
+      resolve(value);
+    };
+    form.onsubmit = (e) => { e.preventDefault(); if (input.value) finish(input.value); else input.focus(); };
+    show.onclick = () => { setShown(input.type === "password"); input.focus(); };
+    ov.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Escape") finish(null); };
+    document.getElementById('pdfPwCancel').onclick = () => finish(null);
+    ov.classList.add('show');
+    input.focus();
+  });
+}
+// Opens a PDF, asking for its password if it has one. Cancelling rejects with code "pdf-locked".
+async function openPdf(bytes, name, hint){
   const lib = await loadPdfjs();
-  const pdf = await lib.getDocument({ data: bytes }).promise;
+  const task = lib.getDocument({ data: bytes, cMapUrl: PDFJS_BASE + "../../cmaps/", cMapPacked: true, standardFontDataUrl: PDFJS_BASE + "../../standard_fonts/" });
+  let locked = false, cancelled = false, typed = null, triedLast = false;
+  task.onPassword = (answer) => {
+    locked = true;
+    if (pdfPassword && !triedLast){ triedLast = true; answer(pdfPassword); return; }
+    askPdfPassword(name, typed !== null, hint).then(pw => {
+      if (pw === null){ cancelled = true; answer(new Error("cancelled")); return; }
+      typed = pw; answer(pw);
+    });
+  };
+  try{
+    const pdf = await task.promise;
+    if (typed !== null) pdfPassword = typed;
+    return { pdf, locked };
+  }catch(e){
+    if (cancelled) throw Object.assign(new Error("הקובץ מוגן בסיסמה"), { code: "pdf-locked" });
+    throw e;
+  }
+}
+// A PDF that needs a password comes back as an unlocked copy (each page as a sharp image), so the
+// scan can read it and it opens later without the password. Any other file comes back untouched.
+async function unlockPdf(file){
+  if (file.type !== "application/pdf" && !/\.pdf$/i.test(file.name || "")) return file;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!new TextDecoder("latin1").decode(bytes).includes("/Encrypt")) return file;
+  const { pdf, locked } = await openPdf(bytes, file.name, "הסיסמה משמשת רק לפתיחה במכשיר הזה ולא נשמרת. להוצאה או לסריקה עובר עותק פתוח, בלי סיסמה.");
+  if (!locked) return file;
+  uploadUI.show("פותח את הקובץ הנעול…", { from: "🔒", to: "🔓", hint: "זה לוקח כמה שניות." });
+  try{
+    const side = pdf.numPages <= 6 ? 2000 : pdf.numPages <= 15 ? 1600 : 1200;
+    const canvas = document.createElement("canvas");
+    const pages = [];
+    for (let n = 1; n <= pdf.numPages; n++){
+      uploadUI.set((n - 1) / pdf.numPages, `עמוד ${n} מתוך ${pdf.numPages}`);
+      const page = await pdf.getPage(n);
+      const base = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: side / Math.max(base.width, base.height) });
+      canvas.width = Math.round(viewport.width); canvas.height = Math.round(viewport.height);
+      await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+      pages.push({ jpeg: await canvasJpeg(canvas), w: canvas.width, h: canvas.height, pw: base.width, ph: base.height });
+      page.cleanup();
+    }
+    canvas.width = canvas.height = 0; // frees the memory right away on phones
+    return new File(jpegsToPdf(pages), file.name || "קבלה.pdf", { type: "application/pdf" });
+  } finally { uploadUI.hide(); }
+}
+// Unlocks every picked file before a scan. Returns null (after telling why) if one stayed locked.
+async function unlockForScan(files){
+  const out = [];
+  for (const f of files){
+    try{ out.push(await unlockPdf(f)); }
+    catch(e){
+      if (e && e.code === "pdf-locked"){ toast("הסריקה בוטלה — הקובץ נשאר נעול"); return null; }
+      console.warn("tripcost: pdf unlock failed", e);
+      toast("לא הצלחנו לפתוח את הקובץ הנעול. בדקו את החיבור ונסו שוב.");
+      return null;
+    }
+  }
+  return out;
+}
+// Android browsers can't show a PDF inside a page, so every page is drawn onto a canvas.
+async function renderPdfInto(bytes, container, name){
+  const { pdf } = await openPdf(bytes, name, "הסיסמה משמשת רק לפתיחה במכשיר הזה ולא נשמרת.");
   const dpr = Math.min(window.devicePixelRatio || 1, 3);
   const width = Math.min(900, Math.max(300, container.clientWidth - 16));
   for (let n = 1; n <= pdf.numPages; n++){
@@ -1980,8 +2096,12 @@ async function viewerShow(token, blob, name){
   if (blob.type === "application/pdf"){
     body.appendChild(stage);
     try{
-      await renderPdfInto(new Uint8Array(await blob.arrayBuffer()), stage);
+      await renderPdfInto(new Uint8Array(await blob.arrayBuffer()), stage, name);
     }catch(e){
+      if (e && e.code === "pdf-locked"){
+        if (token === viewerToken) viewerMessage("הקובץ מוגן בסיסמה ולא נפתח.");
+        return;
+      }
       console.error("tripcost: pdf render failed", e);
       if (token === viewerToken) viewerMessage("לא ניתן להציג את הקובץ כאן — אפשר להוריד אותו בכפתור למעלה.");
     }
@@ -4835,10 +4955,12 @@ document.getElementById('tfTicketCamera').addEventListener('change', onTicketsPi
 document.getElementById('tfTicketInput').addEventListener('change', onTicketsPicked);
 
 async function onTicketsPicked(e){
-  const picked = [...(e.target.files || [])];
+  let picked = [...(e.target.files || [])];
   e.target.value = "";
   if (!picked.length) return;
   if (picked.length > 4){ toast("אפשר עד 4 קבצים בכל פעם — נלקחו הראשונים"); picked.length = 4; }
+  picked = await unlockForScan(picked);
+  if (!picked) return;
   const seq = ++ticketSeq;
   const btn = document.getElementById('btnScanTickets');
   const saveBtn = document.getElementById('btnSaveTrip');
@@ -5088,36 +5210,45 @@ async function imageToPdf(file){
   ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h);          // transparent PNGs get a white page
   ctx.drawImage(bitmap, 0, 0, w, h);
   if (bitmap.close) bitmap.close();
-  const jpegBlob = await new Promise(res => canvas.toBlob(res, "image/jpeg", 0.85));
-  if (!jpegBlob) throw new Error("jpeg encode failed");
-  const jpeg = new Uint8Array(await jpegBlob.arrayBuffer());
-
   // Page width = A4 width (595pt), height follows the photo's proportions
-  const pw = 595, ph = Math.round(pw * h / w * 100) / 100;
+  const page = { jpeg: await canvasJpeg(canvas), w, h, pw: 595, ph: 595 * h / w };
+  const name = (file.name || "תמונה").replace(/\.[^.]+$/, "") + ".pdf";
+  return new File(jpegsToPdf([page]), name, { type: "application/pdf" });
+}
+async function canvasJpeg(canvas){
+  const blob = await new Promise(res => canvas.toBlob(res, "image/jpeg", 0.85));
+  if (!blob) throw new Error("jpeg encode failed");
+  return new Uint8Array(await blob.arrayBuffer());
+}
+// Writes a PDF with one full-page JPEG per page. pages: [{jpeg, w, h (pixels), pw, ph (points)}]
+function jpegsToPdf(pages){
   const enc = new TextEncoder();
   const chunks = [];
   let length = 0;
   const offsets = [];
   const push = (part) => { const b = typeof part === "string" ? enc.encode(part) : part; chunks.push(b); length += b.length; };
   const obj = (n, body) => { offsets[n] = length; push(`${n} 0 obj\n`); body(); push("\nendobj\n"); };
-  const content = `q ${pw} 0 0 ${ph} 0 0 cm /Im0 Do Q`;
+  const pt = (v) => Math.round(v * 100) / 100;
+  const first = (i) => 3 + i * 3; // each page takes three objects: page, image, content
   push("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
   obj(1, () => push("<< /Type /Catalog /Pages 2 0 R >>"));
-  obj(2, () => push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"));
-  obj(3, () => push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>`));
-  obj(4, () => {
-    push(`<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`);
-    push(jpeg);
-    push("\nendstream");
+  obj(2, () => push(`<< /Type /Pages /Kids [${pages.map((p, i) => first(i) + " 0 R").join(" ")}] /Count ${pages.length} >>`));
+  pages.forEach((p, i) => {
+    const n = first(i), pw = pt(p.pw), ph = pt(p.ph);
+    const content = `q ${pw} 0 0 ${ph} 0 0 cm /Im0 Do Q`;
+    obj(n, () => push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] /Resources << /XObject << /Im0 ${n + 1} 0 R >> >> /Contents ${n + 2} 0 R >>`));
+    obj(n + 1, () => {
+      push(`<< /Type /XObject /Subtype /Image /Width ${p.w} /Height ${p.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpeg.length} >>\nstream\n`);
+      push(p.jpeg);
+      push("\nendstream");
+    });
+    obj(n + 2, () => push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`));
   });
-  obj(5, () => push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`));
-  const xref = length;
-  let table = "xref\n0 6\n0000000000 65535 f \n";
-  for (let n = 1; n <= 5; n++) table += String(offsets[n]).padStart(10, "0") + " 00000 n \n";
-  push(table + `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
-
-  const name = (file.name || "תמונה").replace(/\.[^.]+$/, "") + ".pdf";
-  return new File(chunks, name, { type: "application/pdf" });
+  const size = 3 + pages.length * 3, xref = length;
+  let table = `xref\n0 ${size}\n0000000000 65535 f \n`;
+  for (let n = 1; n < size; n++) table += String(offsets[n]).padStart(10, "0") + " 00000 n \n";
+  push(table + `trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  return chunks;
 }
 
 document.getElementById('efFileInput').addEventListener('change', async (e) => {
@@ -5134,6 +5265,12 @@ document.getElementById('efFileInput').addEventListener('change', async (e) => {
       btn.textContent = "⏳ ממיר ל-PDF…";
       try{ file = await imageToPdf(original); }
       catch(err){ console.warn("tripcost: pdf conversion failed, keeping the image", err); failed++; }
+    } else {
+      try{ file = await unlockPdf(original); }
+      catch(err){
+        if (!err || err.code !== "pdf-locked") console.warn("tripcost: pdf unlock failed", err);
+        toast("הקובץ צורף כשהוא נעול — הסיסמה תידרש בכל פתיחה");
+      }
     }
     currentAttachments.push({ id: uid(), name: file.name, type: file.type, size: file.size, file: file, isNew: true });
     renderAttachChips();
@@ -6175,12 +6312,14 @@ document.getElementById('efScanInput').addEventListener('change', onScanPicked);
 // count once, separate charges (deposit + balance, two receipts) are summed.
 const MAX_SCAN_FILES = 8;
 async function onScanPicked(e){
-  const picked = [...(e.target.files || [])];
+  let picked = [...(e.target.files || [])];
   e.target.value = "";
   if (!picked.length) return;
   if (picked.length > MAX_SCAN_FILES){ toast(`אפשר עד ${MAX_SCAN_FILES} קבצים בכל פעם — נלקחו הראשונים`); picked.length = MAX_SCAN_FILES; }
   const trip = activeTrip();
   if (!trip) return;
+  picked = await unlockForScan(picked);
+  if (!picked) return;
   // Photos first go through the straightening screen (crop + square the corners); PDFs go straight on.
   for (let i = 0; i < picked.length; i++){
     if (!cropCanStraighten(picked[i])) continue;
@@ -6667,8 +6806,8 @@ document.getElementById('mainCol').addEventListener('scroll', (e) => {
    BUILD_STAMP / BUILD_EPOCH are updated on every push that changes this page. The page
    published on the site is compared with this one; if its BUILD_EPOCH is later, the footer offers a
    refresh. (Comparing with commit dates showed the hint forever whenever a push forgot the stamp.) */
-const BUILD_STAMP = '26/12/2026 16:19';
-const BUILD_EPOCH = 1798294742713; // ms — when this exact file was pushed
+const BUILD_STAMP = '30/12/2026 11:37';
+const BUILD_EPOCH = 1798623463237; // ms — when this exact file was pushed
 async function reloadFresh(){
   try{
     const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
